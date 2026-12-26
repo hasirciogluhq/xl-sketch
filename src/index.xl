@@ -1,0 +1,2 @@
+// xl-sketch: quantiles (p50, p95, p99) of many values with a relative error, in sketches that can be put together.
+export { Sketch, SMALLEST, LARGEST, MAX_BUCKETS } from "sketch"

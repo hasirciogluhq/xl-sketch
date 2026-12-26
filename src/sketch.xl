@@ -1,0 +1,289 @@
+// A quantile sketch with a relative error, after DDSketch (https://arxiv.org/abs/1908.10693). Value v is counted in bucket
+// ceil(log_gamma(v)), where gamma = (1 + accuracy) / (1 - accuracy); any value of a bucket is within `accuracy` of its middle.
+// Two sketches of one accuracy add up bucket by bucket, so parts of the data can be counted apart and put together.
+from "std" import Vec, assert
+from "std/math" import ln, exp, ceil
+
+/// Values closer to zero than this count as zero.
+export const SMALLEST: f64 = 1.0e-9
+/// Values further from zero than this count as this.
+export const LARGEST: f64 = 1.0e18
+/// A store keeps at most this many buckets. When there would be more, those nearest to zero are put into one.
+export const MAX_BUCKETS: usize = 4096
+const DEFAULT_ACCURACY: f64 = 0.01
+
+/// The counts of the buckets of one sign, from bucket `first` on.
+class Store {
+    counts: Vec<f64>
+    first: i64
+
+    fn init(self) {
+        self.counts = Vec<f64>()
+        self.first = 0
+    }
+
+    fn add(self, index: i64, count: f64) {
+        if self.counts.length() == 0 {
+            self.first = index
+            self.counts.push(count)
+            return
+        }
+        local last = self.first + self.counts.length() as i64 - 1
+        if index < self.first || index > last {
+            local low = index < self.first ? index : self.first
+            local high = index > last ? index : last
+            if high - low + 1 > MAX_BUCKETS as i64 { low = high - MAX_BUCKETS as i64 + 1 }
+            if low != self.first || high != last { self.resize(low, high) }
+        }
+        // Below `first` only after buckets were given up.
+        local at = index < self.first ? 0 : (index - self.first) as usize
+        self.counts.set(at, *self.counts.get(at) + count)
+    }
+
+    /// Makes the store hold `low` to `high`; what lies below `low` moves into it.
+    fn resize(self, low: i64, high: i64) {
+        local size = (high - low + 1) as usize
+        local out = Vec<f64>()
+        for i in 0..size { out.push(0.0) }
+        for i in 0..self.counts.length() {
+            local index = self.first + i as i64
+            local at = index < low ? 0 : (index - low) as usize
+            out.set(at, *out.get(at) + *self.counts.get(i))
+        }
+        self.counts = out
+        self.first = low
+    }
+
+    fn merge(self, other: *Store) {
+        for i in 0..other.counts.length() {
+            local c = *other.counts.get(i)
+            if c > 0.0 { self.add(other.first + i as i64, c) }
+        }
+    }
+}
+
+/// Counts values and answers which one stands at a given share of them.
+export class Sketch {
+    accuracy: f64
+    logGamma: f64
+    positive: Store
+    negative: Store             // by the bucket of the value without its sign
+    zero: f64
+    total: f64
+    added: f64                  // the sum of the values
+    low: f64
+    high: f64
+
+    /// `accuracy` is the largest relative error of a quantile, between 0 and 1, such as 0.01; with another value it is 0.01.
+    fn init(self, accuracy: f64) {
+        self.accuracy = accuracy > 0.0 && accuracy < 1.0 ? accuracy : DEFAULT_ACCURACY
+        self.logGamma = ln((1.0 + self.accuracy) / (1.0 - self.accuracy))
+        self.positive = Store()
+        self.negative = Store()
+        self.zero = 0.0
+        self.total = 0.0
+        self.added = 0.0
+        self.low = 0.0
+        self.high = 0.0
+    }
+
+    /// The number of values counted.
+    fn count(self) -> f64 { return self.total }
+
+    fn sum(self) -> f64 { return self.added }
+
+    /// The smallest value counted, 0 when there is none.
+    fn min(self) -> f64 { return self.low }
+
+    fn max(self) -> f64 { return self.high }
+
+    fn isEmpty(self) -> bool { return self.total <= 0.0 }
+
+    fn add(self, value: f64) { self.addMany(value, 1.0) }
+
+    /// Counts `value` as often as `count`. A NaN and a count that is not above 0 are passed over.
+    fn addMany(self, value: f64, count: f64) {
+        if value != value || !(count > 0.0) { return }
+        local v = clamped(value)
+        self.widen(v, v)
+        self.total += count
+        self.added += v * count
+        self.put(v, count)
+    }
+
+    /// Counts `count` values spread evenly between `lower` and `upper`, which is what a bucket of a histogram says of them.
+    fn addRange(self, lower: f64, upper: f64, count: f64) {
+        if lower != lower || upper != upper || !(count > 0.0) { return }
+        local a = clamped(lower)
+        local b = clamped(upper)
+        if b <= a {
+            self.addMany(a, count)
+            return
+        }
+        self.widen(a, b)
+        self.total += count
+        self.added += (a + b) / 2.0 * count
+        local each = count / (b - a)        // values per unit of width
+        if a < 0.0 { self.spread(&self.negative, b < 0.0 ? -b : 0.0, -a, each) }
+        if b > 0.0 { self.spread(&self.positive, a > 0.0 ? a : 0.0, b, each) }
+    }
+
+    /// Spreads the part from `low` to `high`, both without a sign, over the buckets of a store.
+    fn spread(self, store: *Store, low: f64, high: f64, each: f64) {
+        local start = low
+        if start < SMALLEST {
+            local end = high < SMALLEST ? high : SMALLEST
+            self.zero += (end - start) * each
+            start = SMALLEST
+        }
+        if high <= start { return }
+        local index = self.indexOf(start)
+        local last = self.indexOf(high)
+        // The buckets a store would give up anyway are counted in one step.
+        if last - index >= MAX_BUCKETS as i64 {
+            local first = last - MAX_BUCKETS as i64 + 1
+            local bound = self.boundOf(first - 1)
+            store.add(first, (bound - start) * each)
+            start = bound
+            index = first
+        }
+        while index <= last {
+            local bound = index == last ? high : self.boundOf(index)
+            if bound > start {
+                store.add(index, (bound - start) * each)
+                start = bound
+            }
+            index++
+        }
+    }
+
+    fn put(self, v: f64, count: f64) {
+        if v >= SMALLEST { self.positive.add(self.indexOf(v), count) }
+        else if v <= -SMALLEST { self.negative.add(self.indexOf(-v), count) }
+        else { self.zero += count }
+    }
+
+    fn widen(self, low: f64, high: f64) {
+        if self.total <= 0.0 || low < self.low { self.low = low }
+        if self.total <= 0.0 || high > self.high { self.high = high }
+    }
+
+    fn indexOf(self, v: f64) -> i64 { return ceil(ln(v) / self.logGamma) as i64 }
+
+    /// The upper bound of a bucket.
+    fn boundOf(self, index: i64) -> f64 { return exp(index as f64 * self.logGamma) }
+
+    /// The middle of a bucket: at most `accuracy` away from every value of it.
+    fn middleOf(self, index: i64) -> f64 { return self.boundOf(index) * (1.0 - self.accuracy) }
+
+    /// Adds the counts of `other`. False, and nothing is added, when its accuracy is another one.
+    fn merge(self, other: *Sketch) -> bool {
+        if other.accuracy != self.accuracy { return false }
+        if other.total <= 0.0 { return true }
+        self.widen(other.low, other.high)
+        self.total += other.total
+        self.added += other.added
+        self.zero += other.zero
+        self.positive.merge(&other.positive)
+        self.negative.merge(&other.negative)
+        return true
+    }
+
+    /// The value below which the share `q` of the values lies: 0.5 is the median, 0.99 the p99. 0 when nothing was counted.
+    fn quantile(self, q: f64) -> f64 {
+        if self.total <= 0.0 { return 0.0 }
+        local share = q > 0.0 ? (q < 1.0 ? q : 1.0) : 0.0
+        if share == 0.0 { return self.low }
+        if share == 1.0 { return self.high }
+        // The nearest rank: the first value at which this many are counted.
+        local rank = share * self.total - 1.0e-9
+        local seen = 0.0
+        local i = self.negative.counts.length()
+        while i > 0 {
+            i--
+            seen += *self.negative.counts.get(i)
+            if seen >= rank { return self.within(-self.middleOf(self.negative.first + i as i64)) }
+        }
+        seen += self.zero
+        if seen >= rank { return self.within(0.0) }
+        for j in 0..self.positive.counts.length() {
+            seen += *self.positive.counts.get(j)
+            if seen >= rank { return self.within(self.middleOf(self.positive.first + j as i64)) }
+        }
+        return self.high
+    }
+
+    fn within(self, v: f64) -> f64 { return v < self.low ? self.low : (v > self.high ? self.high : v) }
+}
+
+fn clamped(v: f64) -> f64 { return v > LARGEST ? LARGEST : (v < -LARGEST ? -LARGEST : v) }
+
+#if test
+fn near(got: f64, want: f64) -> bool {
+    local off = got - want
+    local most = (want < 0.0 ? -want : want) * 0.0101 + 1.0e-12
+    return off <= most && off >= -most
+}
+
+@test fn quantilesOfCountedValues() {
+    local s = Sketch(0.01)
+    assert!(s.isEmpty() && s.quantile(0.5) == 0.0)
+    for i in 1..10001 { s.add(i as f64) }
+    assert!(s.count() == 10000.0 && s.min() == 1.0 && s.max() == 10000.0 && s.sum() == 50005000.0)
+    assert!(near(s.quantile(0.5), 5000.0) && near(s.quantile(0.95), 9500.0) && near(s.quantile(0.99), 9900.0))
+    assert!(s.quantile(0.0) == 1.0 && s.quantile(1.0) == 10000.0 && s.quantile(-1.0) == 1.0 && s.quantile(2.0) == 10000.0)
+}
+
+@test fn signsAndZeroKeepTheirOrder() {
+    local s = Sketch(0.01)
+    for v in [-100.0, -1.0, 0.0, 1.0, 100.0] { s.add(*v) }
+    assert!(s.quantile(0.2) == -100.0 && near(s.quantile(0.4), -1.0) && s.quantile(0.6) == 0.0 && near(s.quantile(0.8), 1.0))
+    local nan = 0.0 / 0.0
+    s.add(nan)
+    s.addMany(5.0, 0.0)
+    assert!(s.count() == 5.0)
+}
+
+@test fn partsPutTogetherGiveTheWhole() {
+    local whole = Sketch(0.01)
+    local odd = Sketch(0.01)
+    local even = Sketch(0.01)
+    for i in 1..2001 {
+        local v = i as f64 / 7.0
+        whole.add(v)
+        if i % 2 == 0 { even.add(v) } else { odd.add(v) }
+    }
+    assert!(odd.merge(&even))
+    for q in [0.01, 0.5, 0.9, 0.99] { assert!(odd.quantile(*q) == whole.quantile(*q)) }
+    assert!(odd.count() == whole.count() && odd.min() == whole.min() && odd.max() == whole.max())
+    local other = Sketch(0.05)
+    assert!(!odd.merge(&other) && odd.count() == 2000.0)
+}
+
+@test fn aRangeIsSpreadEvenly() {
+    local s = Sketch(0.01)
+    s.addRange(0.0, 100.0, 1000.0)
+    s.addRange(100.0, 200.0, 1000.0)
+    assert!(s.count() == 2000.0 && s.sum() == 200000.0)
+    assert!(near(s.quantile(0.25), 50.0) && near(s.quantile(0.75), 150.0))
+    local around = Sketch(0.01)
+    around.addRange(-10.0, 10.0, 100.0)
+    assert!(near(around.quantile(0.25), -5.0) && near(around.quantile(0.75), 5.0))
+    local point = Sketch(0.01)
+    point.addRange(3.0, 3.0, 4.0)
+    assert!(point.count() == 4.0 && point.quantile(0.5) == 3.0)
+}
+
+@test fn theNumberOfBucketsIsBounded() {
+    local s = Sketch(0.01)
+    s.add(1.0e-9)
+    s.add(1.0e18)
+    s.addRange(0.0, 1.0e18, 10.0)
+    assert!(s.positive.counts.length() <= MAX_BUCKETS && s.count() == 12.0)
+    assert!(near(s.quantile(0.5), 5.0e17))
+    local t = Sketch(0.001)
+    t.add(1.0e18)
+    t.add(1.0e-9)
+    assert!(t.positive.counts.length() <= MAX_BUCKETS && t.count() == 2.0 && t.quantile(1.0) == 1.0e18)
+}
+#endif
